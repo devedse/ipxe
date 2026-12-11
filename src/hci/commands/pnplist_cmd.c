@@ -40,6 +40,7 @@ FILE_SECBOOT ( PERMITTED );
 #include <ipxe/efi/efi.h>
 #include <ipxe/efi/efi_driver.h>
 #include <ipxe/efi/efi_path.h>
+#include <ipxe/efi/Protocol/UsbIo.h>
 #endif
 
 /** @file
@@ -57,6 +58,14 @@ FILE_SECBOOT ( PERMITTED );
  * a VMBus channel, driven through the firmware's SNP.  Windows names it
  * VMBUS\{device class}\{channel instance}, and both GUIDs are in the
  * firmware's device path for it, so those are listed instead.
+ *
+ * A USB network adapter (e.g. a USB-C dongle on a laptop) driven
+ * through the firmware's SNP sits below the PCI USB host controller, so
+ * its device description is the controller's.  Its firmware device path
+ * has USB nodes, though, and the firmware's USB I/O protocol gives its
+ * device descriptor: Windows names it USB\VID_xxxx&PID_xxxx\<serial
+ * number> when it has a usable serial number, so the vendor, product,
+ * release, serial number and port path are listed instead.
  *
  * With --store, the result is stored as a URL-encoded query string
  * (net0_ven=0x8086&net0_dev=...).
@@ -110,6 +119,9 @@ struct pnp_hop {
 /** Length of a GUID in text form, including the NUL */
 #define PNP_GUID_LEN 37
 
+/** Maximum length of a USB serial number kept, including the NUL */
+#define PNP_USB_SERIAL_LEN 128
+
 /** What pnplist reports about one network device */
 struct pnp_nic {
 	/** Network device */
@@ -120,6 +132,30 @@ struct pnp_nic {
 	char vmbus_class[PNP_GUID_LEN];
 	/** VMBus channel instance: the instance ID Windows gives the NIC */
 	char vmbus_instance[PNP_GUID_LEN];
+	/** The NIC is a USB device rather than a PCI device */
+	int usb;
+	/** USB vendor ID */
+	uint16_t usb_vid;
+	/** USB product ID */
+	uint16_t usb_pid;
+	/** USB device release number (bcdDevice) */
+	uint16_t usb_rev;
+	/** USB device class (bDeviceClass) */
+	uint8_t usb_class;
+	/** Number of interfaces of the active configuration (0 if unknown) */
+	uint8_t usb_interfaces;
+	/** USB interface number the NIC uses (from the device path) */
+	uint8_t usb_iface;
+	/** USB serial number (printable ASCII), or empty if none */
+	char usb_serial[PNP_USB_SERIAL_LEN];
+	/** The device has a serial number that isn't printable ASCII */
+	int usb_serial_unusable;
+	/** Number of USB ports from the root hub down to the NIC */
+	unsigned int usb_nports;
+	/** USB ports from the root hub down (firmware numbering, from 0) */
+	uint8_t usb_ports[PNP_MAX_HOPS];
+	/** USB host controller found below the NIC */
+	int usb_hc;
 	/** PCI bus:dev.fn address */
 	unsigned int busdevfn;
 	/** Hardware-ID fields */
@@ -466,6 +502,147 @@ static int pnp_read_vmbus ( struct net_device *netdev, struct pnp_nic *nic ) {
 	return -ENODEV;
 }
 
+/**
+ * Read a USB network adapter driven through the firmware's SNP
+ *
+ * The USB nodes of the firmware's device path give the port path, and
+ * the firmware's USB I/O protocol on the USB device the descriptors.
+ *
+ * @v netdev		Network device
+ * @v nic		NIC report to fill in
+ * @ret rc		Return status code (-ENODEV if not a USB device)
+ */
+static int pnp_read_usb ( struct net_device *netdev, struct pnp_nic *nic ) {
+	EFI_BOOT_SERVICES *bs = efi_systab->BootServices;
+	struct efi_device *efidev;
+	EFI_DEVICE_PATH_PROTOCOL *path;
+	EFI_DEVICE_PATH_PROTOCOL *remaining;
+	USB_DEVICE_PATH *usbpath;
+	EFI_USB_IO_PROTOCOL *usbio;
+	EFI_USB_DEVICE_DESCRIPTOR device;
+	EFI_USB_CONFIG_DESCRIPTOR config;
+	EFI_HANDLE handle;
+	EFI_STATUS efirc;
+	UINT16 *languages;
+	UINT16 languages_len;
+	UINT16 language;
+	CHAR16 *serial;
+	unsigned int i;
+	int is_usb = 0;
+	size_t len;
+	int rc;
+
+	/* Only a NIC driven through the firmware has a device path */
+	efidev = efidev_parent ( netdev->dev );
+	if ( ! efidev )
+		return -ENODEV;
+
+	/* Collect the USB ports from the device path */
+	for ( path = efidev->path ; path ; path = efi_path_next ( path ) ) {
+		if ( path->Type == END_DEVICE_PATH_TYPE )
+			break;
+		if ( path->Type != MESSAGING_DEVICE_PATH )
+			continue;
+		if ( ( path->SubType == MSG_USB_CLASS_DP ) ||
+		     ( path->SubType == MSG_USB_WWID_DP ) ) {
+			is_usb = 1;
+			continue;
+		}
+		if ( path->SubType != MSG_USB_DP )
+			continue;
+		len = ( ( path->Length[1] << 8 ) | path->Length[0] );
+		if ( len < sizeof ( *usbpath ) )
+			continue;
+		usbpath = container_of ( path, USB_DEVICE_PATH, Header );
+		if ( nic->usb_nports < PNP_MAX_HOPS ) {
+			nic->usb_ports[nic->usb_nports++] =
+				usbpath->ParentPortNumber;
+		}
+		nic->usb_iface = usbpath->InterfaceNumber;
+		is_usb = 1;
+	}
+	if ( ! is_usb )
+		return -ENODEV;
+	printf ( "DEBUG: %s is a USB device, EFI device path: %s\n",
+		 netdev->name, efi_devpath_text ( efidev->path ) );
+	nic->usb = 1;
+
+	/* Find the USB device's I/O protocol: the longest part of the
+	 * path that has one.
+	 */
+	remaining = efidev->path;
+	if ( ( efirc = bs->LocateDevicePath ( &efi_usb_io_protocol_guid,
+					      &remaining, &handle ) ) != 0 ) {
+		rc = -EEFI ( efirc );
+		printf ( "DEBUG: %s: no USB I/O protocol: %s\n",
+			 netdev->name, strerror ( rc ) );
+		return 0;
+	}
+	if ( ( rc = efi_open ( handle, &efi_usb_io_protocol_guid,
+			       &usbio ) ) != 0 ) {
+		printf ( "DEBUG: %s: could not open USB I/O: %s\n",
+			 netdev->name, strerror ( rc ) );
+		return 0;
+	}
+
+	/* Read the device descriptor */
+	if ( ( efirc = usbio->UsbGetDeviceDescriptor ( usbio,
+						       &device ) ) != 0 ) {
+		rc = -EEFI ( efirc );
+		printf ( "DEBUG: %s: could not read the USB device "
+			 "descriptor: %s\n", netdev->name, strerror ( rc ) );
+		return 0;
+	}
+	nic->usb_vid = device.IdVendor;
+	nic->usb_pid = device.IdProduct;
+	nic->usb_rev = device.BcdDevice;
+	nic->usb_class = device.DeviceClass;
+	if ( usbio->UsbGetConfigDescriptor ( usbio, &config ) == 0 )
+		nic->usb_interfaces = config.NumInterfaces;
+
+	/* Read the serial number, in the device's first language */
+	if ( ! device.StrSerialNumber )
+		goto done;
+	language = 0x0409;
+	if ( ( usbio->UsbGetSupportedLanguages ( usbio, &languages,
+						 &languages_len ) == 0 ) &&
+	     ( languages_len >= sizeof ( languages[0] ) ) ) {
+		language = languages[0];
+	}
+	if ( ( efirc = usbio->UsbGetStringDescriptor ( usbio, language,
+						       device.StrSerialNumber,
+						       &serial ) ) != 0 ) {
+		rc = -EEFI ( efirc );
+		printf ( "DEBUG: %s: could not read the USB serial number: "
+			 "%s\n", netdev->name, strerror ( rc ) );
+		goto done;
+	}
+	for ( i = 0 ; serial[i] && ( i < ( sizeof ( nic->usb_serial ) - 1 ) ) ;
+	      i++ ) {
+		if ( ( serial[i] < 0x20 ) || ( serial[i] > 0x7e ) ) {
+			nic->usb_serial_unusable = 1;
+			break;
+		}
+		nic->usb_serial[i] = serial[i];
+	}
+	if ( nic->usb_serial_unusable || serial[i] )
+		memset ( nic->usb_serial, 0, sizeof ( nic->usb_serial ) );
+	if ( serial[i] && ! nic->usb_serial_unusable ) {
+		printf ( "DEBUG: %s: USB serial number too long, ignored\n",
+			 netdev->name );
+		nic->usb_serial_unusable = 1;
+	}
+	bs->FreePool ( serial );
+
+ done:
+	printf ( "DEBUG: %s: USB VID=0x%04x PID=0x%04x REV=0x%04x class=0x%02x "
+		 "interfaces=%d interface=%d serial=\"%s\"%s\n", netdev->name,
+		 nic->usb_vid, nic->usb_pid, nic->usb_rev, nic->usb_class,
+		 nic->usb_interfaces, nic->usb_iface, nic->usb_serial,
+		 ( nic->usb_serial_unusable ? " (unusable)" : "" ) );
+	return 0;
+}
+
 #else /* PLATFORM_efi */
 
 /**
@@ -477,6 +654,18 @@ static int pnp_read_vmbus ( struct net_device *netdev, struct pnp_nic *nic ) {
  */
 static int pnp_read_vmbus ( struct net_device *netdev __unused,
 			    struct pnp_nic *nic __unused ) {
+	return -ENODEV;
+}
+
+/**
+ * Read a USB network adapter (only possible on EFI)
+ *
+ * @v netdev		Network device
+ * @v nic		NIC report to fill in
+ * @ret rc		Return status code
+ */
+static int pnp_read_usb ( struct net_device *netdev __unused,
+			  struct pnp_nic *nic __unused ) {
 	return -ENODEV;
 }
 
@@ -498,6 +687,18 @@ static int pnp_read_nic ( struct net_device *netdev, struct pnp_nic *nic ) {
 	nic->netdev = netdev;
 
 	printf ( "\nDEBUG: ==== Processing device '%s' ====\n", netdev->name );
+
+	/* A USB adapter reports the USB host controller as its PCI device,
+	 * so look for USB first.
+	 */
+	if ( pnp_read_usb ( netdev, nic ) == 0 ) {
+		if ( pnp_get_pci_device ( netdev, &pci ) == 0 ) {
+			nic->busdevfn = pci.busdevfn;
+			pnp_fill_hop ( &pci, &nic->id );
+			nic->usb_hc = 1;
+		}
+		return 0;
+	}
 
 	/* Get the underlying PCI device */
 	if ( ( rc = pnp_get_pci_device ( netdev, &pci ) ) != 0 ) {
@@ -578,6 +779,29 @@ static void pnp_print_nic ( struct pnp_nic *nic ) {
 		return;
 	}
 
+	if ( nic->usb ) {
+		printf ( "USB\\VID_%04X&PID_%04X&REV_%04X", nic->usb_vid,
+			 nic->usb_pid, nic->usb_rev );
+		if ( nic->usb_serial[0] ) {
+			printf ( "\\%s", nic->usb_serial );
+		} else {
+			printf ( " (no usable serial number, so the instance "
+				 "ID depends on the USB port)" );
+		}
+		printf ( " USB network adapter on port" );
+		for ( i = 0 ; i < nic->usb_nports ; i++ )
+			printf ( "%s%d", ( i ? "." : " " ), nic->usb_ports[i] );
+		if ( nic->usb_hc ) {
+			printf ( ", host controller %04x:%04x at %02x:%02x.%x",
+				 nic->id.vendor, nic->id.device,
+				 PCI_BUS ( nic->busdevfn ),
+				 PCI_SLOT ( nic->busdevfn ),
+				 PCI_FUNC ( nic->busdevfn ) );
+		}
+		printf ( "\n" );
+		return;
+	}
+
 	printf ( "PCI\\VEN_%04X&DEV_%04X&SUBSYS_%04X%04X&REV_%02X",
 		 nic->id.vendor, nic->id.device, nic->id.subsys_device,
 		 nic->id.subsys_vendor, nic->id.revision );
@@ -607,6 +831,34 @@ static void pnp_print_nic ( struct pnp_nic *nic ) {
 }
 
 /**
+ * URL-encode text for a query string value
+ *
+ * Letters, digits and "-._~" are kept; everything else becomes %XX.
+ *
+ * @v text		Text
+ * @v buf		Buffer to fill in (three times the text's length, plus one)
+ */
+static void pnp_urlencode ( const char *text, char *buf ) {
+	static const char hex[] = "0123456789ABCDEF";
+	unsigned char c;
+
+	for ( ; ( c = *text ) ; text++ ) {
+		if ( ( ( c >= 'A' ) && ( c <= 'Z' ) ) ||
+		     ( ( c >= 'a' ) && ( c <= 'z' ) ) ||
+		     ( ( c >= '0' ) && ( c <= '9' ) ) ||
+		     ( c == '-' ) || ( c == '.' ) || ( c == '_' ) ||
+		     ( c == '~' ) ) {
+			*(buf++) = c;
+		} else {
+			*(buf++) = '%';
+			*(buf++) = hex[ c >> 4 ];
+			*(buf++) = hex[ c & 0xf ];
+		}
+	}
+	*buf = '\0';
+}
+
+/**
  * Format NIC reports as a URL-encoded query string
  *
  * Per NIC: netN_ven, _dev, _subsys_ven, _subsys_dev, _rev, _bus_loc,
@@ -618,6 +870,13 @@ static void pnp_print_nic ( struct pnp_nic *nic ) {
  *
  * A Hyper-V VMBus adapter is given as netN_bus=vmbus, netN_vmbus_class
  * and netN_vmbus_instance (GUIDs without braces) instead.
+ *
+ * A USB adapter is given as netN_bus=usb, netN_usb_vid, _usb_pid,
+ * _usb_rev, _usb_class, _usb_interfaces, _usb_iface, _usb_ports (port
+ * numbers from the root hub down, dot-separated, numbered from 0 as the
+ * firmware does), _usb_serial (URL-encoded, empty if none or unusable),
+ * _usb_serial_unusable and, when found, the host controller's
+ * _usb_hc_ven, _usb_hc_dev and _usb_hc_loc instead.
  *
  * As with ssnprintf(), call this with a NULL buffer and zero size to
  * find the length needed, then again to fill in the buffer.
@@ -633,6 +892,7 @@ static size_t pnp_format_nics ( char *buf, size_t size,
 	struct pnp_nic *nic;
 	struct pnp_hop *hop;
 	const char *name;
+	char serial[ ( PNP_USB_SERIAL_LEN * 3 ) + 1 ];
 	size_t len = 0;
 	unsigned int i;
 	unsigned int j;
@@ -647,6 +907,40 @@ static size_t pnp_format_nics ( char *buf, size_t size,
 					   ( i ? "&" : "" ), name,
 					   name, nic->vmbus_class,
 					   name, nic->vmbus_instance );
+			continue;
+		}
+		if ( nic->usb ) {
+			pnp_urlencode ( nic->usb_serial, serial );
+			len += ssnprintf ( ( buf + len ), ( size - len ),
+					   "%s%s_bus=usb&%s_usb_vid=0x%04x"
+					   "&%s_usb_pid=0x%04x&%s_usb_rev=0x%04x"
+					   "&%s_usb_class=0x%02x"
+					   "&%s_usb_interfaces=%d&%s_usb_iface=%d"
+					   "&%s_usb_serial=%s"
+					   "&%s_usb_serial_unusable=%d&%s_usb_ports=",
+					   ( i ? "&" : "" ), name,
+					   name, nic->usb_vid, name, nic->usb_pid,
+					   name, nic->usb_rev, name, nic->usb_class,
+					   name, nic->usb_interfaces,
+					   name, nic->usb_iface, name, serial,
+					   name, nic->usb_serial_unusable, name );
+			for ( j = 0 ; j < nic->usb_nports ; j++ ) {
+				len += ssnprintf ( ( buf + len ), ( size - len ),
+						   "%s%d", ( j ? "." : "" ),
+						   nic->usb_ports[j] );
+			}
+			if ( nic->usb_hc ) {
+				len += ssnprintf ( ( buf + len ),
+						   ( size - len ),
+						   "&%s_usb_hc_ven=0x%04x"
+						   "&%s_usb_hc_dev=0x%04x"
+						   "&%s_usb_hc_loc=%02x:%02x.%x",
+						   name, nic->id.vendor,
+						   name, nic->id.device, name,
+						   PCI_BUS ( nic->busdevfn ),
+						   PCI_SLOT ( nic->busdevfn ),
+						   PCI_FUNC ( nic->busdevfn ) );
+			}
 			continue;
 		}
 		len += ssnprintf ( ( buf + len ), ( size - len ),
@@ -771,7 +1065,7 @@ static int pnplist_exec ( int argc, char **argv ) {
 		goto err_alloc;
 	}
 
-	/* Read every PCI and VMBus network device, skipping all others */
+	/* Read every PCI, VMBus and USB network device, skipping all others */
 	for_each_netdev ( netdev ) {
 		if ( pnp_read_nic ( netdev, &nics[count] ) != 0 )
 			continue;
