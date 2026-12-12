@@ -94,6 +94,7 @@ FILE_SECBOOT ( PERMITTED );
 #define ERRFILE_efi_disklog	       ( ERRFILE_CORE | 0x00350000 )
 #define ERRFILE_datauri		       ( ERRFILE_CORE | 0x00360000 )
 #define ERRFILE_dmesg		       ( ERRFILE_CORE | 0x00370000 )
+#define ERRFILE_iort		       ( ERRFILE_CORE | 0x00380000 )
 
 #define ERRFILE_eisa		     ( ERRFILE_DRIVER | 0x00000000 )
 #define ERRFILE_isa		     ( ERRFILE_DRIVER | 0x00010000 )
@@ -460,6 +461,10 @@ FILE_SECBOOT ( PERMITTED );
 #define ERRFILE_tlskey		      ( ERRFILE_OTHER | 0x006e0000 )
 #define ERRFILE_gcm		      ( ERRFILE_OTHER | 0x006f0000 )
 #define ERRFILE_tlsfmt		      ( ERRFILE_OTHER | 0x00700000 )
+/* Fork-only (devedse/ipxe): uses the last free number so that it stays
+ * clear of the numbers upstream hands out in sequence.
+ */
+#define ERRFILE_pnplist_cmd	      ( ERRFILE_OTHER | 0x007f0000 )
 
 /** @} */
 

@@ -62,6 +62,7 @@ import alibabacloud_sts20150401.client
 import alibabacloud_sts20150401.models
 import alibabacloud_tea_openapi as openapi
 import alibabacloud_tea_openapi.client
+import alibabacloud_tea_openapi.exceptions
 import alibabacloud_tea_openapi.models
 import alibabacloud_tea_util as util
 import alibabacloud_tea_util.client
@@ -108,6 +109,21 @@ RUNTIME_OPTS = util.models.RuntimeOptions(
     max_attempts=5,
     connect_timeout=10000,
     read_timeout=120000,
+)
+OSS_OPTS = dict(
+    retry_max_attempts=5,
+    connect_timeout=10,
+    readwrite_timeout=120,
+)
+
+# Non-transient API call exceptions may be reported as either
+# UnretryableException (if no response is received, e.g. due to a
+# network error) or AlibabaCloudException (if an error response is
+# received).
+#
+API_EXCEPTIONS = (
+    openapi.client.UnretryableException,
+    openapi.exceptions.AlibabaCloudException,
 )
 
 # For regions in mainland China, the Chinese state censorship laws
@@ -237,7 +253,11 @@ def all_clients(region, account):
     fcep = '%s.%s.fc.aliyuncs.com' % (account, region)
     fcconf = openapi.models.Config(credential=cred, endpoint=fcep)
     osscred = oss.credentials.EnvironmentVariableCredentialsProvider()
-    ossconf = oss.config.Config(credentials_provider=osscred, region=region)
+    ossconf = oss.config.Config(
+        region=region,
+        credentials_provider=osscred,
+        **OSS_OPTS
+    )
     clients = Clients(
         region=region,
         censored=region.startswith('cn-'),
@@ -246,6 +266,15 @@ def all_clients(region, account):
         oss=oss.client.Client(ossconf),
     )
     return clients
+
+def check_region(clients):
+    """Check that region is basically working"""
+    req = ecs.models.DescribeZonesRequest(region_id=clients.region)
+    rsp = clients.ecs.describe_zones_with_options(req, RUNTIME_OPTS)
+    working = bool(rsp.body.zones.zone)
+    if not working:
+        logger.info("skip broken region %s" % clients.region)
+    return working
 
 def delete_temp_function(clients, func):
     """Remove temporary function"""
@@ -258,7 +287,7 @@ def create_temp_function(clients, role):
     req = fc.models.ListFunctionsRequest(prefix=IPXE_STORAGE_PREFIX)
     try:
         rsp = clients.fc.list_functions_with_options(req, {}, RUNTIME_OPTS)
-    except openapi.client.UnretryableException:
+    except API_EXCEPTIONS:
         # AliCloud provides no other way to detect non-working regions
         return None
     funcs = [x.function_name for x in rsp.body.functions or ()]
@@ -445,6 +474,7 @@ def delete_snapshots(clients):
 def wait_for_task(clients, task_id):
     """Wait for task to complete"""
     status = 'Unknowable'
+    last_exc = None
     for i in range(POLL_MAX_RETRIES):
         time.sleep(POLL_INTERVAL_SEC)
         req = ecs.models.DescribeTasksRequest(
@@ -453,7 +483,8 @@ def wait_for_task(clients, task_id):
         )
         try:
             rsp = clients.ecs.describe_tasks_with_options(req, RUNTIME_OPTS)
-        except openapi.client.UnretryableException:
+        except API_EXCEPTIONS as exc:
+            last_exc = exc
             continue
         assert len(rsp.body.task_set.task) == 1
         assert rsp.body.task_set.task[0].task_id == task_id
@@ -461,11 +492,12 @@ def wait_for_task(clients, task_id):
         if status not in ('Waiting', 'Processing'):
             break
     if status != 'Finished':
-        raise RuntimeError(status)
+        raise RuntimeError(status) from last_exc
 
 def wait_for_image(clients, image_id):
     """Wait for image to become available"""
     status = 'Unknowable'
+    last_exc = None
     for i in range(POLL_MAX_RETRIES):
         time.sleep(POLL_INTERVAL_SEC)
         req = ecs.models.DescribeImagesRequest(
@@ -474,7 +506,8 @@ def wait_for_image(clients, image_id):
         )
         try:
             rsp = clients.ecs.describe_images_with_options(req, RUNTIME_OPTS)
-        except openapi.client.UnretryableException:
+        except API_EXCEPTIONS as exc:
+            last_exc = exc
             continue
         if len(rsp.body.images.image):
             assert len(rsp.body.images.image) == 1
@@ -483,7 +516,7 @@ def wait_for_image(clients, image_id):
             if status != 'Creating':
                 break
     if status != 'Available':
-        raise RuntimeError(status)
+        raise RuntimeError(status) from last_exc
 
 def import_image(clients, image, bucket):
     """Import image"""
@@ -584,6 +617,19 @@ if not args.name:
 # Use all regions if none specified
 regions = args.region or all_regions()
 
+# Construct per-region clients
+account = account_id()
+clients = {region: all_clients(region, account) for region in regions}
+
+# Filter out broken regions (if not explicitly specified)
+if not args.region:
+    with ThreadPoolExecutor(max_workers=len(regions)) as executor:
+        futures = {executor.submit(check_region,
+                                   clients=clients[region]): region
+                   for region in regions}
+        broken = [futures[x] for x in as_completed(futures) if not x.result()]
+    regions = [x for x in regions if x not in broken]
+
 # Construct image list
 images = [image(x, args.family, args.name, args.public) for x in args.image]
 imports = [(region, image) for region in regions for image in images]
@@ -591,10 +637,6 @@ workers = len(imports)
 
 # Look up resource names
 fcrole = role_arn(args.role)
-
-# Construct per-region clients
-account = account_id()
-clients = {region: all_clients(region, account) for region in regions}
 
 # Delete existing images from all regions, if applicable
 if args.overwrite:
