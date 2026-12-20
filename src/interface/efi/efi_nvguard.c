@@ -535,6 +535,13 @@ nvguard_rt_set_variable ( CHAR16 *name, EFI_GUID *guid, UINT32 attrs,
  * exist only in the shadow are listed after the firmware's own, so
  * that enumeration matches what GetVariable() returns.
  *
+ * Every call to the firmware gets the caller's full buffer length:
+ * a successful call shrinks the length to the name it returned, so
+ * after skipping a deleted variable a longer next name would
+ * otherwise come back as EFI_BUFFER_TOO_SMALL with a length that the
+ * caller's buffer already has.  (Windows' boot entry enumeration
+ * fails on that, and its first-boot setup with it.)
+ *
  * @v len		Name buffer length
  * @v name		Previous name, overwritten with the next
  * @v guid		Previous vendor GUID, overwritten with the next
@@ -546,9 +553,11 @@ nvguard_rt_get_next_variable_name ( UINTN *len, CHAR16 *name,
 	struct nvguard_state *state = nvguard_rt_state;
 	struct nvguard_slot *slot;
 	EFI_STATUS efirc;
+	UINTN size;
 
 	if ( ! ( len && name && guid ) )
 		return state->get_next_variable_name ( len, name, guid );
+	size = *len;
 
 	/* Continue through the shadow-only variables, if applicable */
 	slot = nvguard_find ( state, name, guid );
@@ -560,9 +569,12 @@ nvguard_rt_get_next_variable_name ( UINTN *len, CHAR16 *name,
 
 	/* Otherwise enumerate the firmware's variables */
 	while ( 1 ) {
+		*len = size;
 		efirc = state->get_next_variable_name ( len, name, guid );
-		if ( efirc == EFI_NOT_FOUND )
+		if ( efirc == EFI_NOT_FOUND ) {
+			*len = size;
 			return nvguard_next_shadow ( state, 0, len, name, guid );
+		}
 		if ( efirc != 0 )
 			return efirc;
 		slot = nvguard_find ( state, name, guid );
