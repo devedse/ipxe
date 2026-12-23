@@ -51,6 +51,18 @@ FILE_SECBOOT ( PERMITTED );
  * inlined, and copy loops use volatile accesses so that the compiler
  * cannot turn them into calls to memcpy() and friends, which live
  * outside the section.
+ *
+ * An operating system that enforces the firmware's Memory Attributes
+ * Table (such as Windows with Memory Integrity, also called HVCI)
+ * runs only the runtime code that this table describes as read-only
+ * and executable.  Firmware derives these attributes from the PE
+ * images that it loaded, and EDK2 describes any other runtime code as
+ * read-only and non-executable.  Windows then crashes (stop code
+ * 0x7E) on its first call to a hook.  The NVRAM guard therefore
+ * installs its own copy of the table, in which its code is
+ * executable.  The firmware rebuilds its table whenever runtime
+ * memory is allocated, and so the copy is renewed each time that the
+ * table is reinstalled, and on exit from boot services.
  */
 
 #include <stdint.h>
@@ -75,7 +87,35 @@ FILE_SECBOOT ( PERMITTED );
 #define NVGUARD_LOG_LEN 128
 
 /** State structure version */
-#define NVGUARD_VERSION 2
+#define NVGUARD_VERSION 3
+
+/** Number of pages allocated for the Memory Attributes Table copy
+ *
+ * This provides room for several hundred entries.
+ */
+#define NVGUARD_MAT_PAGES 8
+
+/** Memory Attributes Table GUID */
+#define EFI_MEMORY_ATTRIBUTES_TABLE_GUID				\
+	{ 0xdcfa911d, 0x26eb, 0x469f,					\
+	  { 0xa2, 0x20, 0x38, 0xb7, 0xdc, 0x46, 0x12, 0x20 } }
+
+/** Memory Attributes Table */
+struct nvguard_mat {
+	/** Version */
+	UINT32 version;
+	/** Number of entries */
+	UINT32 count;
+	/** Size of an entry */
+	UINT32 desc_len;
+	/** Flags (reserved in version 1) */
+	UINT32 flags;
+	/** Entries (each an EFI_MEMORY_DESCRIPTOR, plus any padding) */
+	UINT8 desc[0];
+} __attribute__ (( packed ));
+
+/** All runtime code supports forward-edge control flow integrity */
+#define NVGUARD_MAT_FORWARD_CFI 0x00000001UL
 
 /** Log actions */
 enum nvguard_action {
@@ -151,6 +191,20 @@ struct nvguard_state {
 	EFI_GET_NEXT_VARIABLE_NAME get_next_variable_name;
 	/** Firmware ConvertPointer() */
 	EFI_CONVERT_POINTER convert_pointer;
+	/** System table (valid only until exit from boot services) */
+	EFI_SYSTEM_TABLE *systab;
+	/** Memory Attributes Table copy (valid as for the system table) */
+	struct nvguard_mat *mat;
+	/** Memory Attributes Table GUID */
+	EFI_GUID mat_guid;
+	/** Start address of the runtime code */
+	UINT64 code_start;
+	/** End address of the runtime code */
+	UINT64 code_end;
+	/** Number of times the Memory Attributes Table was replaced */
+	UINT32 mat_count;
+	/** Reserved */
+	UINT32 mat_reserved;
 	/** Log */
 	struct nvguard_log log[NVGUARD_LOG_LEN];
 	/** Shadow slots */
@@ -604,11 +658,135 @@ nvguard_rt_virtual ( EFI_EVENT event __unused, void *context __unused ) {
 	convert ( 0, ( ( void ** ) &nvguard_rt_state ) );
 }
 
+/**
+ * Add entry to Memory Attributes Table copy (runtime section)
+ *
+ * @v mat		Memory Attributes Table copy
+ * @v desc		Descriptor to copy
+ * @v start		Start address
+ * @v end		End address
+ * @ret copy		Copied descriptor
+ */
+__nvguard_inline EFI_MEMORY_DESCRIPTOR *
+nvguard_mat_add ( struct nvguard_mat *mat, const EFI_MEMORY_DESCRIPTOR *desc,
+		  UINT64 start, UINT64 end ) {
+	EFI_MEMORY_DESCRIPTOR *copy;
+
+	copy = ( ( void * ) &mat->desc[ mat->count++ * mat->desc_len ] );
+	nvguard_copy ( copy, desc, mat->desc_len );
+	copy->PhysicalStart = start;
+	copy->NumberOfPages = ( ( end - start ) >> EFI_PAGE_SHIFT );
+	return copy;
+}
+
+/**
+ * Describe runtime code in the Memory Attributes Table (runtime section)
+ *
+ * This is called (via the copy in runtime services code memory, since
+ * iPXE itself may already have been unloaded) before exit from boot
+ * services only.  It must not allocate memory, since that would
+ * change the memory map.
+ *
+ * @v event		Event
+ * @v context		Event context
+ */
+static void EFIAPI __nvguard_rt
+nvguard_rt_mat ( EFI_EVENT event __unused, void *context __unused ) {
+	struct nvguard_state *state = nvguard_rt_state;
+	EFI_SYSTEM_TABLE *systab = state->systab;
+	struct nvguard_mat *mat = state->mat;
+	UINT64 code_start = state->code_start;
+	UINT64 code_end = state->code_end;
+	const struct nvguard_mat *fw = NULL;
+	const EFI_MEMORY_DESCRIPTOR *desc;
+	EFI_MEMORY_DESCRIPTOR *code;
+	UINT64 start;
+	UINT64 end;
+	unsigned int added = 0;
+	unsigned int i;
+	UINTN max;
+
+	/* Find the current table.  Do nothing if there is none, or if
+	 * it is already our copy.  (The firmware may install an
+	 * invalid pointer as a placeholder.)
+	 */
+	for ( i = 0 ; i < systab->NumberOfTableEntries ; i++ ) {
+		if ( nvguard_guid_eq ( &systab->ConfigurationTable[i].VendorGuid,
+				       &state->mat_guid ) ) {
+			fw = systab->ConfigurationTable[i].VendorTable;
+			break;
+		}
+	}
+	if ( ( fw == NULL ) || ( fw == mat ) ||
+	     ( ( ( intptr_t ) fw ) & ( sizeof ( UINT64 ) - 1 ) ) )
+		return;
+
+	/* Do nothing if the table is malformed, or too large to add
+	 * the (at most two) extra entries
+	 */
+	if ( ( fw->count == 0 ) || ( fw->desc_len < sizeof ( *desc ) ) )
+		return;
+	max = ( ( ( NVGUARD_MAT_PAGES * EFI_PAGE_SIZE ) - sizeof ( *mat ) ) /
+		fw->desc_len );
+	if ( ( max < 2 ) || ( fw->count > ( max - 2 ) ) )
+		return;
+
+	/* Our code does not support forward-edge control flow integrity */
+	mat->version = fw->version;
+	mat->count = 0;
+	mat->desc_len = fw->desc_len;
+	mat->flags = ( fw->flags & ~NVGUARD_MAT_FORWARD_CFI );
+
+	/* Copy entries, cutting out our code and adding it in order */
+	for ( i = 0 ; i < fw->count ; i++ ) {
+		desc = ( ( const void * ) &fw->desc[ i * fw->desc_len ] );
+		start = desc->PhysicalStart;
+		end = ( start + ( desc->NumberOfPages << EFI_PAGE_SHIFT ) );
+		if ( ( end <= code_start ) || ( added && start >= code_end ) ) {
+			nvguard_mat_add ( mat, desc, start, end );
+			continue;
+		}
+		if ( start < code_start )
+			nvguard_mat_add ( mat, desc, start, code_start );
+		if ( ! added ) {
+			code = nvguard_mat_add ( mat, desc, code_start,
+						 code_end );
+			code->Type = EfiRuntimeServicesCode;
+			code->Attribute &= ~( EFI_MEMORY_XP | EFI_MEMORY_RP |
+					      EFI_MEMORY_WP );
+			code->Attribute |= ( EFI_MEMORY_RUNTIME |
+					     EFI_MEMORY_RO );
+			added = 1;
+		}
+		if ( end > code_end ) {
+			nvguard_mat_add ( mat, desc,
+					  ( ( start > code_end ) ?
+					    start : code_end ), end );
+		}
+	}
+	if ( ! added ) {
+		desc = ( ( const void * ) fw->desc );
+		code = nvguard_mat_add ( mat, desc, code_start, code_end );
+		code->Type = EfiRuntimeServicesCode;
+		code->Attribute = ( EFI_MEMORY_RUNTIME | EFI_MEMORY_RO );
+	}
+
+	/* Install our copy.  Replacing an existing configuration table
+	 * does not allocate memory.
+	 */
+	if ( systab->BootServices->InstallConfigurationTable (
+						&state->mat_guid, mat ) == 0 )
+		state->mat_count++;
+}
+
 /** Start of runtime section (from the linker script) */
 extern char _nvguard_rt[];
 
 /** End of runtime section (from the linker script) */
 extern char _envguard_rt[];
+
+/** Memory Attributes Table GUID */
+static EFI_GUID efi_nvguard_mat_guid = EFI_MEMORY_ATTRIBUTES_TABLE_GUID;
 
 /** Marker variable vendor GUID */
 static EFI_GUID efi_nvguard_guid = {
@@ -655,14 +833,18 @@ int efi_nvguard_install ( physaddr_t *state_phys ) {
 	void *symbols[] = {
 		nvguard_rt_get_variable, nvguard_rt_set_variable,
 		nvguard_rt_get_next_variable_name, nvguard_rt_virtual,
-		&nvguard_rt_state,
+		nvguard_rt_mat, &nvguard_rt_state,
 	};
 	size_t code_len = ( _envguard_rt - _nvguard_rt );
 	struct efi_nvguard_marker marker;
 	struct nvguard_state *state;
 	EFI_PHYSICAL_ADDRESS code_addr;
 	EFI_PHYSICAL_ADDRESS state_addr;
-	EFI_EVENT event;
+	EFI_PHYSICAL_ADDRESS mat_addr;
+	EFI_EVENT virtual_event;
+	EFI_EVENT mat_event;
+	EFI_EVENT exit_event;
+	EFI_EVENT_NOTIFY mat_notify;
 	EFI_TPL tpl;
 	UINT32 attrs;
 	UINTN len;
@@ -709,6 +891,13 @@ int efi_nvguard_install ( physaddr_t *state_phys ) {
 		rc = -EEFI ( efirc );
 		goto err_alloc_state;
 	}
+	if ( ( efirc = bs->AllocatePages ( AllocateAnyPages,
+					   EfiBootServicesData,
+					   NVGUARD_MAT_PAGES,
+					   &mat_addr ) ) != 0 ) {
+		rc = -EEFI ( efirc );
+		goto err_alloc_mat;
+	}
 	code = phys_to_virt ( code_addr );
 	state = phys_to_virt ( state_addr );
 
@@ -723,6 +912,13 @@ int efi_nvguard_install ( physaddr_t *state_phys ) {
 	state->set_variable = rs->SetVariable;
 	state->get_next_variable_name = rs->GetNextVariableName;
 	state->convert_pointer = rs->ConvertPointer;
+	state->systab = efi_systab;
+	state->mat = phys_to_virt ( mat_addr );
+	memcpy ( &state->mat_guid, &efi_nvguard_mat_guid,
+		 sizeof ( state->mat_guid ) );
+	state->code_start = code_addr;
+	state->code_end = ( code_addr + ( EFI_SIZE_TO_PAGES ( code_len ) <<
+					  EFI_PAGE_SHIFT ) );
 
 	/* Copy runtime code, and point it at the state */
 	memcpy ( code, _nvguard_rt, code_len );
@@ -734,10 +930,32 @@ int efi_nvguard_install ( physaddr_t *state_phys ) {
 					 TPL_NOTIFY,
 					 efi_nvguard_copy_of ( code,
 							nvguard_rt_virtual ),
-					 NULL, &event ) ) != 0 ) {
+					 NULL, &virtual_event ) ) != 0 ) {
 		rc = -EEFI ( efirc );
-		goto err_event;
+		goto err_virtual_event;
 	}
+
+	/* Describe the runtime code in the Memory Attributes Table,
+	 * whenever the firmware reinstalls it and (in case the
+	 * firmware does not signal this) on exit from boot services
+	 */
+	mat_notify = efi_nvguard_copy_of ( code, nvguard_rt_mat );
+	if ( ( efirc = bs->CreateEventEx ( EVT_NOTIFY_SIGNAL, TPL_CALLBACK,
+					   mat_notify, NULL,
+					   &efi_nvguard_mat_guid,
+					   &mat_event ) ) != 0 ) {
+		rc = -EEFI ( efirc );
+		goto err_mat_event;
+	}
+	if ( ( efirc = bs->CreateEvent ( EVT_SIGNAL_EXIT_BOOT_SERVICES,
+					 TPL_CALLBACK, mat_notify, NULL,
+					 &exit_event ) ) != 0 ) {
+		rc = -EEFI ( efirc );
+		goto err_exit_event;
+	}
+	tpl = bs->RaiseTPL ( TPL_CALLBACK );
+	mat_notify ( NULL, NULL );
+	bs->RestoreTPL ( tpl );
 
 	/* Install hooks */
 	tpl = bs->RaiseTPL ( TPL_HIGH_LEVEL );
@@ -764,13 +982,21 @@ int efi_nvguard_install ( physaddr_t *state_phys ) {
 	}
 
 	DBGC ( &efi_nvguard_guid, "NVGUARD active: %zd bytes of code at "
-	       "%#08llx, state at %#08llx\n", code_len,
-	       ( ( unsigned long long ) code_addr ),
-	       ( ( unsigned long long ) state_addr ) );
+	       "%#08llx, state at %#08llx, attributes table %sreplaced\n",
+	       code_len, ( ( unsigned long long ) code_addr ),
+	       ( ( unsigned long long ) state_addr ),
+	       ( state->mat_count ? "" : "not " ) );
 	*state_phys = state_addr;
 	return 0;
 
- err_event:
+	bs->CloseEvent ( exit_event );
+ err_exit_event:
+	bs->CloseEvent ( mat_event );
+ err_mat_event:
+	bs->CloseEvent ( virtual_event );
+ err_virtual_event:
+	bs->FreePages ( mat_addr, NVGUARD_MAT_PAGES );
+ err_alloc_mat:
 	bs->FreePages ( state_addr, EFI_SIZE_TO_PAGES ( sizeof ( *state ) ) );
  err_alloc_state:
 	bs->FreePages ( code_addr, EFI_SIZE_TO_PAGES ( code_len ) );
