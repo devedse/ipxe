@@ -124,6 +124,7 @@ FILE_SECBOOT ( PERMITTED );
 #define SHELL_CMD		/* Shell command */
 #define SHIM_CMD		/* EFI shim command (or dummy command) */
 //#define NVGUARD_CMD		/* EFI NVRAM guard command (or dummy command) */
+//#define DISKCUT_CMD		/* EFI internal disk cut-off command (or dummy command) */
 #define SYNC_CMD		/* Sync command */
 //#define TIME_CMD		/* Time commands */
 #define USB_CMD			/* USB commands */

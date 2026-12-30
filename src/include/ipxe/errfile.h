@@ -467,6 +467,8 @@ FILE_SECBOOT ( PERMITTED );
 #define ERRFILE_pnplist_cmd	      ( ERRFILE_OTHER | 0x007f0000 )
 #define ERRFILE_efi_nvguard	      ( ERRFILE_OTHER | 0x007e0000 )
 #define ERRFILE_nvguard_cmd	      ( ERRFILE_OTHER | 0x007d0000 )
+#define ERRFILE_efi_diskcut	      ( ERRFILE_OTHER | 0x007c0000 )
+#define ERRFILE_diskcut_cmd	      ( ERRFILE_OTHER | 0x007b0000 )
 
 /** @} */
 
