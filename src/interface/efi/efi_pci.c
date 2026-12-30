@@ -204,17 +204,16 @@ static int efipci_discover_any ( struct pci_device *pci,
 		if ( ( index < tmp.count ) || ( index > best ) ) {
 			range->start = tmp.start;
 			range->count = tmp.count;
+			*handle = handles[i];
 			best = index;
 		}
 
 		/* Stop if this range contains the target bus:dev.fn address */
-		if ( index < tmp.count ) {
-			*handle = handles[i];
+		if ( index < tmp.count )
 			break;
-		}
 	}
 
-	/* Check for a range containing the target bus:dev.fn address */
+	/* Check for failure to find any ranges */
 	if ( ! *handle ) {
 		rc = -ENOENT;
 		goto err_range;
@@ -246,6 +245,57 @@ static void efipci_discover ( uint32_t busdevfn, struct pci_range *range ) {
 }
 
 /**
+ * Check if PCI bus probing is allowed
+ *
+ * @v pci		PCI device
+ * @ret allowed		Bus probing is allowed
+ *
+ * We allow direct probing if the firmware has failed to create a PCI
+ * I/O protocol instance for the device.
+ */
+static int efipci_can_probe ( struct pci_device *pci ) {
+	EFI_BOOT_SERVICES *bs = efi_systab->BootServices;
+	EFI_GUID *protocol = &efi_pci_io_protocol_guid;
+	EFI_HANDLE *handles;
+	UINTN count;
+	unsigned int i;
+	int allowed;
+	uint32_t busdevfn;
+	EFI_STATUS efirc;
+	int rc;
+
+	/* Assume probing is allowed unless we find a matching handle */
+	allowed = 1;
+
+	/* Locate all PCI I/O protocol handles */
+	if ( ( efirc = bs->LocateHandleBuffer ( ByProtocol, protocol, NULL,
+						&count, &handles ) ) != 0 ) {
+		rc = -EEFI ( efirc );
+		DBGC ( pci, "EFIPCI " PCI_FMT " cannot locate protocols: %s\n",
+		       PCI_ARGS ( pci ), strerror ( rc ) );
+		goto err_locate;
+	}
+
+	/* Look for a matching handle */
+	for ( i = 0 ; i < count ; i++ ) {
+		if ( ( rc = efipci_location ( handles[i], &busdevfn ) ) != 0 )
+			continue;
+		if ( busdevfn == pci->busdevfn ) {
+			allowed = 0;
+			break;
+		}
+	}
+
+	bs->FreePool ( handles );
+ err_locate:
+	if ( allowed ) {
+		DBGC ( pci, "EFIPCI " PCI_FMT " allowing direct probing\n",
+		       PCI_ARGS ( pci ) );
+	}
+	return allowed;
+}
+
+/**
  * Open EFI PCI root bridge I/O protocol for ephemeral use
  *
  * @v pci		PCI device
@@ -264,7 +314,7 @@ static int efipci_root_open ( struct pci_device *pci, EFI_HANDLE *handle,
 	/* Find and cache matching root bridge I/O protocol handle, if any */
 	if ( ( pci->busdevfn - cache.range.start ) >= cache.range.count )
 		efipci_discover_any ( pci, &cache.range, &cache.handle );
-	if ( ! cache.handle )
+	if ( ( pci->busdevfn - cache.range.start ) >= cache.range.count )
 		return -ENOENT;
 	*handle = cache.handle;
 
@@ -434,7 +484,7 @@ void * efipci_ioremap ( struct pci_device *pci, unsigned long bus_addr,
 	return ioremap ( bus_addr, len );
 }
 
-PROVIDE_PCIAPI_INLINE ( efi, pci_can_probe );
+PROVIDE_PCIAPI ( efi, pci_can_probe, efipci_can_probe );
 PROVIDE_PCIAPI ( efi, pci_discover, efipci_discover );
 PROVIDE_PCIAPI_INLINE ( efi, pci_read_config_byte );
 PROVIDE_PCIAPI_INLINE ( efi, pci_read_config_word );
@@ -477,7 +527,6 @@ static int efipci_dma_map ( struct dma_device *dma, struct dma_mapping *map,
 	int rc;
 
 	/* Sanity check */
-	assert ( map->dma == NULL );
 	assert ( map->offset == 0 );
 	assert ( map->token == NULL );
 
@@ -524,13 +573,8 @@ static int efipci_dma_map ( struct dma_device *dma, struct dma_mapping *map,
 	}
 
 	/* Populate mapping */
-	map->dma = dma;
 	map->offset = ( bus - phys );
 	map->token = mapping;
-
-	/* Increment mapping count (for debugging) */
-	if ( DBG_LOG )
-		dma->mapped++;
 
 	return 0;
 
@@ -558,13 +602,8 @@ static void efipci_dma_unmap ( struct dma_device *dma,
 		pci_io->Unmap ( pci_io, map->token );
 
 	/* Clear mapping */
-	map->dma = NULL;
 	map->offset = 0;
 	map->token = NULL;
-
-	/* Decrement mapping count (for debugging) */
-	if ( DBG_LOG )
-		dma->mapped--;
 }
 
 /**
@@ -609,10 +648,6 @@ static void * efipci_dma_alloc ( struct dma_device *dma,
 				     DMA_BI ) ) != 0 )
 		goto err_map;
 
-	/* Increment allocation count (for debugging) */
-	if ( DBG_LOG )
-		dma->allocated++;
-
 	return addr;
 
 	efipci_dma_unmap ( dma, map, len );
@@ -645,10 +680,6 @@ static void efipci_dma_free ( struct dma_device *dma, struct dma_mapping *map,
 
 	/* Free buffer */
 	pci_io->FreeBuffer ( pci_io, pages, addr );
-
-	/* Decrement allocation count (for debugging) */
-	if ( DBG_LOG )
-		dma->allocated--;
 }
 
 /**
@@ -702,6 +733,43 @@ static struct dma_operations efipci_dma_operations = {
  */
 
 /**
+ * Get EFI PCI device location
+ *
+ * @v device		EFI device handle
+ * @v busdevfn		PCI bus:dev.fn address to fill in
+ * @ret rc		Return status code
+ */
+int efipci_location ( EFI_HANDLE device, uint32_t *busdevfn ) {
+	EFI_PCI_IO_PROTOCOL *pci_io;
+	EFI_STATUS efirc;
+	UINTN pci_segment;
+	UINTN pci_bus;
+	UINTN pci_dev;
+	UINTN pci_fn;
+	int rc;
+
+	/* Open PCI I/O protocol */
+	if ( ( rc = efi_open ( device, &efi_pci_io_protocol_guid,
+			       &pci_io ) ) != 0 ) {
+		DBGC ( device, "EFIPCI %s cannot open PCI protocols: %s\n",
+		       efi_handle_name ( device ), strerror ( rc ) );
+		return rc;
+	}
+
+	/* Get PCI bus:dev.fn address */
+	if ( ( efirc = pci_io->GetLocation ( pci_io, &pci_segment, &pci_bus,
+					     &pci_dev, &pci_fn ) ) != 0 ) {
+		rc = -EEFI ( efirc );
+		DBGC ( device, "EFIPCI %s could not get PCI location: %s\n",
+		       efi_handle_name ( device ), strerror ( rc ) );
+		return rc;
+	}
+	*busdevfn = PCI_BUSDEVFN ( pci_segment, pci_bus, pci_dev, pci_fn );
+
+	return 0;
+}
+
+/**
  * Get EFI PCI device information
  *
  * @v device		EFI device handle
@@ -710,9 +778,7 @@ static struct dma_operations efipci_dma_operations = {
  */
 int efipci_info ( EFI_HANDLE device, struct efi_pci_device *efipci ) {
 	EFI_PCI_IO_PROTOCOL *pci_io;
-	UINTN pci_segment, pci_bus, pci_dev, pci_fn;
-	unsigned int busdevfn;
-	EFI_STATUS efirc;
+	uint32_t busdevfn;
 	int rc;
 
 	/* See if device is a PCI device */
@@ -725,14 +791,8 @@ int efipci_info ( EFI_HANDLE device, struct efi_pci_device *efipci ) {
 	efipci->io = pci_io;
 
 	/* Get PCI bus:dev.fn address */
-	if ( ( efirc = pci_io->GetLocation ( pci_io, &pci_segment, &pci_bus,
-					     &pci_dev, &pci_fn ) ) != 0 ) {
-		rc = -EEFI ( efirc );
-		DBGC ( device, "EFIPCI %s could not get PCI location: %s\n",
-		       efi_handle_name ( device ), strerror ( rc ) );
+	if ( ( rc = efipci_location ( device, &busdevfn ) ) != 0 )
 		return rc;
-	}
-	busdevfn = PCI_BUSDEVFN ( pci_segment, pci_bus, pci_dev, pci_fn );
 	pci_init ( &efipci->pci, busdevfn );
 	dma_init ( &efipci->pci.dma, &efipci_dma_operations );
 	DBGCP ( device, "EFIPCI " PCI_FMT " is %s\n",
@@ -777,21 +837,11 @@ int efipci_info ( EFI_HANDLE device, struct efi_pci_device *efipci ) {
  */
 static int efipci_supported ( EFI_HANDLE device ) {
 	struct efi_pci_device efipci;
-	uint8_t hdrtype;
 	int rc;
 
 	/* Get PCI device information */
 	if ( ( rc = efipci_info ( device, &efipci ) ) != 0 )
 		return rc;
-
-	/* Do not attempt to drive bridges */
-	hdrtype = efipci.pci.hdrtype;
-	if ( ( hdrtype & PCI_HEADER_TYPE_MASK ) != PCI_HEADER_TYPE_NORMAL ) {
-		DBGC ( device, "EFIPCI " PCI_FMT " type %02x is not type %02x\n",
-		       PCI_ARGS ( &efipci.pci ), hdrtype,
-		       PCI_HEADER_TYPE_NORMAL );
-		return -ENOTTY;
-	}
 
 	/* Look for a driver */
 	if ( ( rc = pci_find_driver ( &efipci.pci ) ) != 0 ) {

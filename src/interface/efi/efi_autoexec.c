@@ -49,8 +49,17 @@ FILE_SECBOOT ( PERMITTED );
 /** Timeout for autoexec pending operation completion */
 #define EFI_AUTOEXEC_SYNC_TIMEOUT ( 1 * TICKS_PER_SEC )
 
-/** Autoexec script image name */
-#define EFI_AUTOEXEC_NAME "autoexec.ipxe"
+/**
+ * Autoexec script image name
+ *
+ * DevePXEBoot: not upstream's "autoexec.ipxe". In DevePXEBoot's Secure Boot
+ * chain, Microsoft's signed shim starts this iPXE as its next file, and when
+ * the shim refuses it (the key isn't enrolled yet) it starts ipxe.org's
+ * signed iPXE instead. That one asks for "autoexec.ipxe" and gets the key
+ * enrollment script; this iPXE asks for its own name and gets the normal
+ * boot. With the chain off, DevePXEBoot answers both names the same way.
+ */
+#define EFI_AUTOEXEC_NAME "autoexec_deve.ipxe"
 
 /** An EFI autoexec script loader */
 struct efi_autoexec_loader {

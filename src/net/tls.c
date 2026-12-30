@@ -2059,7 +2059,26 @@ static struct io_buffer * tls_alloc_handshake ( struct tls_connection *tls,
  */
 static int tls_send_handshake ( struct tls_connection *tls,
 				struct io_buffer *iobuf ) {
+	const union tls_handshake_header *handshake;
 	int rc;
+
+	/* Sanity check */
+	assert ( iob_len ( iobuf ) >= sizeof ( *handshake ) );
+	handshake = iobuf->data;
+
+	/* Add to transcript digest if this handshake contributes to
+	 * the client negotiation (i.e. if client negotiation is still
+	 * pending).
+	 *
+	 * Always add Certificate and Certificate Verify handshakes
+	 * (which may be used for post-handshake authentication after
+	 * both ends have completed negotiation).
+	 */
+	if ( is_pending ( &tls->client.negotiation ) ||
+	     ( handshake->type == TLS_CERTIFICATE ) ||
+	     ( handshake->type == TLS_CERTIFICATE_VERIFY ) ) {
+		tls_add_handshake ( tls, iobuf->data, iob_len ( iobuf ) );
+	}
 
 	/* Send record */
 	if ( ( rc = tls_send_record ( tls, TLS_TYPE_HANDSHAKE,
@@ -2081,6 +2100,7 @@ static int tls_replay_handshake ( struct tls_connection *tls,
 				  struct io_buffer *iobuf ) {
 
 	/* Add to transcript digest */
+	assert ( is_pending ( &tls->client.negotiation ) );
 	tls_add_handshake ( tls, iobuf->data, iob_len ( iobuf ) );
 
 	/* Free I/O buffer */
@@ -2176,6 +2196,9 @@ static int tls_client_hello ( struct tls_connection *tls,
 
 	/* Prepare ExtendedMasterSecret extension */
 	ext->ems.data = empty;
+
+	/* Prepare PostHandshakeAuth extension */
+	ext->postauth.data = empty;
 
 	/* Prepare MaxFragmentLength extension */
 	ext->frag.len = sizeof ( *frag );
@@ -2671,6 +2694,7 @@ static int tls_send_finished ( struct tls_connection *tls ) {
 	 * activated until after sending the record.
 	 */
 	if ( tls_version ( tls, TLS_VERSION_TLS_1_3 ) &&
+	     ( ! tls_ready ( tls ) ) &&
 	     ( ( rc = tls_prep_cipher ( tls, cipherspec,
 					&tls_application ) ) != 0 ) ) {
 		goto err_prep;
@@ -2679,6 +2703,10 @@ static int tls_send_finished ( struct tls_connection *tls ) {
 	/* Transmit record */
 	if ( ( rc = tls_send_handshake ( tls, iob_disown ( iobuf ) ) ) != 0 )
 		goto err_send;
+
+	/* Do nothing more if this is a post-handshake authentication */
+	if ( tls_ready ( tls ) )
+		goto post_handshake_auth;
 
 	/* Change the (already prepared) cipher specification */
 	if ( tls_version ( tls, TLS_VERSION_TLS_1_3 ) &&
@@ -2697,6 +2725,7 @@ static int tls_send_finished ( struct tls_connection *tls ) {
 
  err_establish:
  err_change:
+ post_handshake_auth:
  err_send:
  err_prep:
  err_verify:
@@ -3428,6 +3457,16 @@ tls_new_certificate_request ( struct tls_connection *tls,
 		       "to private key\n", tls );
 	}
 
+	/* Schedule post-handshake authentication, if applicable */
+	if ( tls_ready ( tls ) ) {
+		tlskey_rewind ( &tls->key );
+		tls->tx.pending |= TLS_TX_CERTIFICATE;
+		if ( cert )
+			tls->tx.pending |= TLS_TX_CERTIFICATE_VERIFY;
+		tls->tx.pending |= TLS_TX_FINISHED;
+		tls_tx_resume ( tls );
+	}
+
 	return 0;
 }
 
@@ -3549,8 +3588,12 @@ static int tls_new_key_update ( struct tls_connection *tls,
 	/* Schedule receive key update */
 	tls->rx.cipherspec.pending = &tls_application;
 
-	/* Schedule transmit key update, if applicable */
-	if ( *update.requested == TLS_KEY_UPDATE_REQUESTED ) {
+	/* Schedule transmit key update, if requested.  Ignore update
+	 * requests if we have not yet completed negotiation and
+	 * started using our own application traffic secret.
+	 */
+	if ( ( *update.requested == TLS_KEY_UPDATE_REQUESTED ) &&
+	     ( ! is_pending ( &tls->client.negotiation ) ) ) {
 		tls->tx.pending |= TLS_TX_KEY_UPDATE;
 		tls_tx_resume ( tls );
 	}
@@ -3594,6 +3637,7 @@ static int tls_new_handshake ( struct tls_connection *tls,
 	struct tls_cursor cursor;
 	size_t remaining;
 	size_t len;
+	int pending;
 	int rc;
 
 	while ( ( remaining = iob_len ( iobuf ) ) ) {
@@ -3617,6 +3661,9 @@ static int tls_new_handshake ( struct tls_connection *tls,
 			/* Leave remaining fragment unconsumed */
 			break;
 		}
+
+		/* Record pre-handshake state of server negotiation */
+		pending = is_pending ( &tls->server.negotiation );
 
 		/* Identify handshake type */
 		switch ( handshake->type ) {
@@ -3661,11 +3708,23 @@ static int tls_new_handshake ( struct tls_connection *tls,
 		if ( handler && ( ( rc = handler ( tls, &cursor ) ) != 0 ) )
 			return rc;
 
-		/* Add to handshake digest (except for Hello Requests,
-		 * which are explicitly excluded).
+		/* Add to transcript digest if this handshake
+		 * contributed to the server negotiation (i.e. if
+		 * negotiation was pending before the handshake was
+		 * handled).
+		 *
+		 * Exclude Hello Request handshakes (which are defined
+		 * to be explicitly excluded from the transcript even
+		 * if encountered mid-negotiation).
+		 *
+		 * Always add Certificate Request handshakes (which
+		 * may be used for post-handshake authentication after
+		 * both ends have completed negotiation).
 		 */
-		if ( handshake->type != TLS_HELLO_REQUEST )
+		if ( ( pending && ( handshake->type != TLS_HELLO_REQUEST ) ) ||
+		     ( handshake->type == TLS_CERTIFICATE_REQUEST ) ) {
 			tls_add_handshake ( tls, handshake, len );
+		}
 
 		/* Move to next handshake record */
 		iob_pull ( iobuf, len );
@@ -3982,10 +4041,6 @@ static int tls_send_record ( struct tls_connection *tls, unsigned int type,
 	/* Record plaintext pointer and length */
 	plaintext = iobuf->data;
 	len = iob_len ( iobuf );
-
-	/* Add to handshake digest if applicable */
-	if ( type == TLS_TYPE_HANDSHAKE )
-		tls_add_handshake ( tls, plaintext, len );
 
 	/* Start constructing ciphertext at start of reserved space */
 	iob_push ( iobuf, tls_iob_reserved ( tls, len ) );

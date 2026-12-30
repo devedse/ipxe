@@ -26,6 +26,11 @@ SECTIONS {
     . = ALIGN ( _page_align );
     .text : {
 	_text = .;
+	/* EFI NVRAM guard runtime code, which is copied out as one block */
+	. = ALIGN ( 16 );
+	_nvguard_rt = .;
+	KEEP(*(.text.nvguard_rt))
+	_envguard_rt = .;
 	*(.text)
 	*(.text.*)
 	_etext = .;

@@ -364,6 +364,7 @@ extern void tlskey_stop ( struct tls_key_schedule *tlskey );
 extern void tlskey_digest ( struct tls_key_schedule *tlskey,
 			    const void *data, size_t len );
 extern void tlskey_message ( struct tls_key_schedule *tlskey );
+extern void tlskey_rewind ( struct tls_key_schedule *tlskey );
 extern void tlskey_reset ( struct tls_key_schedule *tlskey );
 extern int tlskey_apply ( struct tls_key_schedule *tlskey,
 			  const void *shared, size_t shared_len );
