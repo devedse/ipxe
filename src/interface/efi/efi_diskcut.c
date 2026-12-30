@@ -55,6 +55,11 @@ FILE_SECBOOT ( PERMITTED );
  * Neither switch survives a reset, so the disks are back when the PC
  * restarts.  They are also back after the PC has been asleep.
  *
+ * Intel platforms can hide NVMe disks behind another controller ("RAID
+ * mode" of the SATA controller, or VMD).  Those cannot be cut off, but
+ * are reported, since an operating system with Intel's driver still
+ * finds them.
+ *
  */
 
 /** PCI Express capabilities register */
@@ -96,6 +101,24 @@ FILE_SECBOOT ( PERMITTED );
 /** Interface disabled */
 #define AHCI_PxSSTS_DET_OFFLINE 0x4
 
+/** Intel AHCI vendor-specific capabilities register */
+#define AHCI_VSCAP 0xa4
+
+/** Controller can hide NVMe disks */
+#define AHCI_VSCAP_REMAP 0x00000001UL
+
+/** Intel AHCI hidden disks register */
+#define AHCI_REMAP_CAP 0x800
+
+/** Class code of a hidden disk */
+#define AHCI_REMAP_DCC(disk) ( 0x888 + ( 0x80 * (disk) ) )
+
+/** Maximum number of hidden disks */
+#define AHCI_REMAP_MAX 3
+
+/** PCI class code of an NVMe disk */
+#define DISKCUT_CLASS_NVME 0x010802UL
+
 /** Maximum time for a disk to disappear, in milliseconds */
 #define DISKCUT_TIMEOUT_MS 1000
 
@@ -124,6 +147,33 @@ static const struct diskcut_pcs diskcut_pcs[] = {
 };
 
 /**
+ * Check for the SATA controller of an Intel chipset
+ *
+ * @v pci		Disk controller
+ * @ret is_intel	This is the SATA controller of an Intel chipset
+ */
+static int diskcut_is_intel ( struct pci_device *pci ) {
+	unsigned int slot = PCI_SLOT ( pci->busdevfn );
+
+	return ( ( pci->vendor == DISKCUT_INTEL ) &&
+		 ( PCI_BUS ( pci->busdevfn ) == 0 ) &&
+		 ( ( slot == 0x17 ) || ( slot == 0x1f ) ) );
+}
+
+/**
+ * Check for Intel VMD, which hides NVMe disks
+ *
+ * @v pci		Disk controller
+ * @ret is_vmd		This is Intel VMD
+ */
+static int diskcut_is_vmd ( struct pci_device *pci ) {
+
+	return ( ( pci->vendor == DISKCUT_INTEL ) &&
+		 ( ( pci->class >> 8 ) == 0x0104 ) &&
+		 ( ! diskcut_is_intel ( pci ) ) );
+}
+
+/**
  * Identify type of disk controller
  *
  * @v pci		PCI device
@@ -135,11 +185,33 @@ static unsigned int diskcut_type ( struct pci_device *pci ) {
 	case 0x0108:	/* NVMe */
 		return DISKCUT_NVME;
 	case 0x0101:	/* IDE (or SATA in compatibility mode) */
-	case 0x0104:	/* RAID (or SATA in RAID mode) */
 	case 0x0106:	/* SATA */
+	case 0x0107:	/* SAS */
 		return DISKCUT_SATA;
+	case 0x0104:	/* RAID (or SATA in RAID mode, or VMD) */
+		return ( diskcut_is_vmd ( pci ) ? DISKCUT_NVME : DISKCUT_SATA );
 	default:
 		return 0;
+	}
+}
+
+/**
+ * Get name of disk controller type
+ *
+ * @v pci		Disk controller
+ * @ret name		Name
+ */
+static const char * diskcut_name ( struct pci_device *pci ) {
+
+	switch ( pci->class >> 8 ) {
+	case 0x0108:
+		return "NVMe";
+	case 0x0107:
+		return "SAS";
+	case 0x0104:
+		return ( diskcut_is_vmd ( pci ) ? "Intel VMD" : "RAID" );
+	default:
+		return "SATA";
 	}
 }
 
@@ -432,17 +504,40 @@ static const char * diskcut_intel ( struct pci_device *pci, EFI_HANDLE handle,
 }
 
 /**
- * Check for the SATA controller of an Intel chipset
+ * Check if the SATA controller of an Intel chipset hides an NVMe disk
  *
  * @v pci		Disk controller
- * @ret is_intel	This is the SATA controller of an Intel chipset
+ * @ret hides		This controller hides an NVMe disk
  */
-static int diskcut_is_intel ( struct pci_device *pci ) {
-	unsigned int slot = PCI_SLOT ( pci->busdevfn );
+static int diskcut_hides_nvme ( struct pci_device *pci ) {
+	EFI_PCI_IO_PROTOCOL *pci_io;
+	EFI_HANDLE handle;
+	uint32_t cap;
+	unsigned int i;
 
-	return ( ( pci->vendor == DISKCUT_INTEL ) &&
-		 ( PCI_BUS ( pci->busdevfn ) == 0 ) &&
-		 ( ( slot == 0x17 ) || ( slot == 0x1f ) ) );
+	/* Open PCI I/O protocol and make registers accessible */
+	handle = diskcut_handle ( pci );
+	if ( ( ! handle ) ||
+	     ( efi_open ( handle, &efi_pci_io_protocol_guid,
+			  &pci_io ) != 0 ) )
+		return 0;
+	pci_io->Attributes ( pci_io, EfiPciIoAttributeOperationEnable,
+			     EFI_PCI_IO_ATTRIBUTE_MEMORY, NULL );
+
+	/* Look for hidden disks.  Registers that do not exist read as
+	 * all ones, which is not the class code of a disk.
+	 */
+	if ( ! ( diskcut_ahci_read ( pci_io, AHCI_VSCAP ) & AHCI_VSCAP_REMAP ))
+		return 0;
+	cap = diskcut_ahci_read ( pci_io, AHCI_REMAP_CAP );
+	for ( i = 0 ; i < AHCI_REMAP_MAX ; i++ ) {
+		if ( ( cap & ( 1UL << i ) ) &&
+		     ( diskcut_ahci_read ( pci_io, AHCI_REMAP_DCC ( i ) ) ==
+		       DISKCUT_CLASS_NVME ) )
+			return 1;
+	}
+
+	return 0;
 }
 
 /**
@@ -460,6 +555,10 @@ static const char * diskcut_one ( struct pci_device *pci, unsigned int types,
 	EFI_HANDLE handle;
 	int exp;
 	int rc;
+
+	/* The disks behind VMD have a PCI bus of their own */
+	if ( diskcut_is_vmd ( pci ) )
+		return "it hides its disks";
 
 	/* Never cut off the disk that iPXE itself was loaded from */
 	handle = diskcut_handle ( pci );
@@ -508,14 +607,23 @@ int efi_diskcut ( unsigned int types, int test ) {
 
 	/* Handle every disk controller, even if one of them fails */
 	for ( ; pci_find_next ( &pci, &busdevfn ) == 0 ; busdevfn++ ) {
-		type = ( diskcut_type ( &pci ) & types );
-		if ( ! type )
-			continue;
-		printf ( "%s controller " PCI_FMT " (%04x:%04x): ",
-			 ( ( type == DISKCUT_NVME ) ? "NVMe" : "SATA" ),
-			 PCI_ARGS ( &pci ), pci.vendor, pci.device );
-		if ( ( why = diskcut_one ( &pci, types, test ) ) != NULL ) {
-			printf ( "NOT cut off: %s\n", why );
+		type = diskcut_type ( &pci );
+		if ( type & types ) {
+			printf ( "%s controller " PCI_FMT " (%04x:%04x): ",
+				 diskcut_name ( &pci ), PCI_ARGS ( &pci ),
+				 pci.vendor, pci.device );
+			if ( ( why = diskcut_one ( &pci, types,
+						   test ) ) != NULL ) {
+				printf ( "NOT cut off: %s\n", why );
+				rc = -ENOTSUP;
+			}
+		}
+		if ( type && ( types & DISKCUT_NVME ) &&
+		     diskcut_is_intel ( &pci ) &&
+		     diskcut_hides_nvme ( &pci ) ) {
+			printf ( "NVMe disk behind " PCI_FMT ": NOT cut off: "
+				 "the BIOS is in RAID mode\n",
+				 PCI_ARGS ( &pci ) );
 			rc = -ENOTSUP;
 		}
 	}

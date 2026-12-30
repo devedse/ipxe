@@ -48,7 +48,7 @@ FILE_SECBOOT ( PERMITTED );
 struct diskcut_options {
 	/** Cut off only NVMe disks */
 	int nvme;
-	/** Cut off only SATA disks */
+	/** Cut off only SATA (and SAS and RAID) disks */
 	int sata;
 	/** Only show what would be cut off */
 	int test;

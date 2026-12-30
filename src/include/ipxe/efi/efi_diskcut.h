@@ -13,7 +13,7 @@ FILE_SECBOOT ( PERMITTED );
 /** Cut off NVMe disks */
 #define DISKCUT_NVME 0x0001
 
-/** Cut off SATA disks */
+/** Cut off SATA disks (also those of SAS and RAID controllers) */
 #define DISKCUT_SATA 0x0002
 
 extern int efi_diskcut ( unsigned int types, int test );
